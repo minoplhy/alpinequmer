@@ -1,0 +1,31 @@
+# Copy to aq.toml (next to ./aq) to override defaults. Every key is optional.
+
+[defaults]
+release = "latest-stable"    # or "edge", "3.24", "3.24-stable", "3.24.4", "aports"
+mem = "1G"                   # per-VM RAM; this host is memory-tight, keep it small
+cpus = 2
+disk = "16G"                 # size of baked base images (VMs can grow with --disk)
+mirror = "https://dl-cdn.alpinelinux.org/alpine"
+
+[paths]
+state = "state"              # images, VM disks, keys (relative to the project dir)
+shared = "shared"            # workspace mounted into every VM
+
+[shared]
+aports = ""                  # e.g. "~/src/aports" to export your aports checkout as ~/aports
+
+[packager]
+name = ""                    # default: git config user.name
+email = ""                   # default: git config user.email
+
+[ssh]
+pubkeys = []                 # extra keys authorised in baked images, e.g. ["~/.ssh/id_ed25519.pub"]
+
+[packages]
+extra = []                   # added to every baked image, e.g. ["meson", "cmake"]
+
+[timeouts]
+boot_kvm = 180
+boot_tcg = 1200
+bake_kvm = 1800
+bake_tcg = 14400

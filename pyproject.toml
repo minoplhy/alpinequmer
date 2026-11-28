@@ -1,0 +1,26 @@
+# Project metadata and tool configuration. alpinequmer runs from a checkout via ./aq
+# (state/ and shared/ live next to it), so there is deliberately no installable entry point.
+[project]
+name = "alpinequmer"
+version = "0.1.0"
+description = "QEMU VMs for building and debugging Alpine Linux packages on every Alpine architecture"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []  # stdlib only
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+# never lint VM state or the shared workspace (it can hold a whole aports checkout)
+extend-exclude = ["state", "shared"]
+force-exclude = true
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "I"]
+ignore = [
+    "E731",  # lambda assignment
+    "B904",  # raise ... from err inside except
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E402"]

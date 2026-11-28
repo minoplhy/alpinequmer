@@ -1,0 +1,6 @@
+* text=auto eol=lf
+# guest-side shell scripts and the entry point must keep LF line endings
+*.sh text eol=lf
+aq   text eol=lf
+*.qcow2 binary
+*.iso   binary

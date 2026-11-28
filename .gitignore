@@ -1,0 +1,24 @@
+# runtime data: images, VM disks, keys, shared workspace
+state/
+shared/
+
+# local configuration (may contain your name/email and paths)
+aq.toml
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+
+# editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store

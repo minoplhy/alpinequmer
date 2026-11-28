@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: tests (python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      # the VM tests create qcow2 overlays and ssh keys; no VM is booted
+      - name: Install qemu-img
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-utils
+      - name: Byte-compile
+        run: python -m compileall -q alpinequmer tests
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+      - name: CLI smoke test
+        run: |
+          ./aq --help
+          ./aq ls
+
+  lint:
+    name: lint (ruff + shellcheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: ruff
+        run: pipx run ruff check --output-format github .
+      - name: shellcheck
+        # guest scripts run under busybox ash, so check them as POSIX sh
+        run: shellcheck -s sh aq alpinequmer/scripts/*.sh
