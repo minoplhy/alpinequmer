@@ -1,6 +1,7 @@
 """VM lifecycle: create, build the QEMU command line, start/stop, ssh, sync."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shlex
@@ -18,11 +19,20 @@ from .config import SCRIPTS_DIR, Config, dump_toml, load_toml, parse_size_mb
 from .qmp import QMP
 
 GUEST_HOME = "/home/dev"
+SUN_PATH_MAX = 107  # AF_UNIX sun_path is 108 bytes including the NUL
 
 
-def qemu_base_args(arch: Arch, name: str, mem: str, cpus: int) -> list[str]:
+def _runtime_dir() -> Path:
+    """Short per-user directory for sockets whose VM-dir path would be too long."""
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg and os.access(xdg, os.W_OK):
+        return Path(xdg) / "aq"
+    return Path(f"/tmp/aq-{os.getuid()}")
+
+
+def qemu_base_args(arch: Arch, name: str, mem: str, cpus: int, cpu: str | None = None) -> list[str]:
     return [arch.qemu_path(), "-name", f"{name},process={name}",
-            "-machine", arch.machine, *arch.accel_args(), *arch.extra,
+            "-machine", arch.machine, *arch.accel_args(cpu), *arch.extra,
             "-m", str(mem), "-smp", str(cpus),
             "-nodefaults", "-display", "none",
             "-object", "rng-random,id=rng0,filename=/dev/urandom",
@@ -159,11 +169,12 @@ class VM:
         base = Path(c["base"])
         meta = images.sdk_meta(base)
         d = self.dir
-        a = qemu_base_args(arch, f"aq-{self.name}", c["mem"], c["cpus"])
-        a += ["-chardev", f"socket,id=ser0,path={d}/serial.sock,server=on,wait=off,"
+        cpu = c.get("cpu") or self.cfg["cpu"].get(arch.name) or None
+        a = qemu_base_args(arch, f"aq-{self.name}", c["mem"], c["cpus"], cpu)
+        a += ["-chardev", f"socket,id=ser0,path={self.sock('serial.sock')},server=on,wait=off,"
                           f"logfile={d}/serial.log,logappend=on",
               "-serial", "chardev:ser0",
-              "-qmp", f"unix:{d}/qmp.sock,server=on,wait=off",
+              "-qmp", f"unix:{self.sock('qmp.sock')},server=on,wait=off",
               "-pidfile", str(d / "qemu.pid"), "-daemonize",
               "-drive", f"file={d}/disk.qcow2,if=none,id=hd0,format=qcow2,discard=unmap,cache=writeback",
               "-device", arch.dev("virtio-blk") + ",drive=hd0"]
@@ -194,7 +205,7 @@ class VM:
             a += ["-gdb", f"tcp:127.0.0.1:{c['gdb_port']}"]
         if meta["boot"] == "kernel":
             a += ["-kernel", str(base / "vmlinuz"), "-initrd", str(base / "initramfs"),
-                  "-append", meta["cmdline"]]
+                  "-append", " ".join(x for x in (meta["cmdline"], c.get("append", "")) if x)]
         else:
             fwp = arch.find_firmware()
             if fwp:
@@ -217,15 +228,32 @@ class VM:
     def running(self) -> bool:
         return self.pid() is not None
 
+    def sock(self, name: str) -> Path:
+        """Socket path: in the VM dir when it fits in sun_path, else a short runtime dir.
+
+        Deterministic, so every command finds the same socket without storing it.
+        """
+        # decide per VM (by the longest socket name) so both sockets stay together
+        if len(os.fsencode(str(self.dir / "serial.sock"))) <= SUN_PATH_MAX:
+            return self.dir / name
+        h = hashlib.sha1(os.fsencode(str(self.dir.resolve()))).hexdigest()[:12]
+        d = _runtime_dir() / h
+        d.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if d.parent.stat().st_uid != os.getuid():
+            raise SystemExit(f"{d.parent} is owned by another user; set XDG_RUNTIME_DIR")
+        os.chmod(d.parent, 0o700)
+        d.mkdir(exist_ok=True, mode=0o700)
+        return d / name
+
     def qmp(self) -> QMP:
-        return QMP(self.dir / "qmp.sock")
+        return QMP(self.sock("qmp.sock"))
 
     def start(self, wait: bool = True, sync: bool = True) -> None:
         if self.running:
             print(f"{self.name} is already running", file=sys.stderr)
         else:
             for s in ("qmp.sock", "serial.sock"):
-                (self.dir / s).unlink(missing_ok=True)
+                self.sock(s).unlink(missing_ok=True)
             argv = self.argv()
             (self.dir / "qemu.cmd").write_text(shlex.join(argv) + "\n")
             r = subprocess.run(argv, capture_output=True, text=True)
@@ -248,11 +276,22 @@ class VM:
             return
         timeout = timeout or (60 if self.arch.kvm_ok() else 240)
         if not force:
-            try:
-                with self.qmp() as q:
-                    q.cmd("system_powerdown")
-            except OSError:
-                pass
+            # Ask the guest over ssh first: kernel-booted guests without ACPI (aarch64,
+            # armv7, riscv64, ...) ignore QMP system_powerdown.
+            asked = False
+            if _banner(self.conf()["ssh_port"]):
+                try:
+                    r = subprocess.run(self.ssh_argv("doas poweroff", tty=False),
+                                       capture_output=True, timeout=30)
+                    asked = r.returncode in (0, 255)  # 255: connection dropped by poweroff
+                except subprocess.TimeoutExpired:
+                    pass
+            if not asked:
+                try:
+                    with self.qmp() as q:
+                        q.cmd("system_powerdown")
+                except OSError:
+                    pass
             t0 = time.time()
             while time.time() - t0 < timeout and self.running:
                 time.sleep(1)
@@ -340,6 +379,8 @@ class VM:
         script += ("cat > /usr/local/bin/aq-build <<'AQ_EOF'\n"
                    + (SCRIPTS_DIR / "aq-build.sh").read_text()
                    + "AQ_EOF\nchmod 755 /usr/local/bin/aq-build\n")
+        script += ("cat > /home/dev/.abuild/abuild.conf <<'AQ_EOF'\n" + keys.abuild_conf(self.cfg)
+                   + "AQ_EOF\nchown dev:dev /home/dev/.abuild/abuild.conf\n")
         script += (SCRIPTS_DIR / "aq-sync.sh").read_text()
         r = self.run("doas sh -s", input=script, check=False, capture=True)
         if r.returncode != 0:
@@ -370,6 +411,9 @@ class VM:
     def remove(self) -> None:
         if self.running:
             self.stop(force=True)
+        sockdir = self.sock("qmp.sock").parent
+        if sockdir != self.dir:
+            shutil.rmtree(sockdir, ignore_errors=True)
         shutil.rmtree(self.dir)
 
 

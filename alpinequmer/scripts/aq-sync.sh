@@ -3,6 +3,16 @@
 set -eu
 : "${AQ_LAN_IF:=eth1}"
 
+# --- repair files a hard power-off left padded with NUL bytes (ext4 delayed
+# allocation); busybox mount can't parse such an fstab, so no shares would mount
+for f in /etc/fstab /etc/hosts /etc/network/interfaces /etc/apk/repositories; do
+	if [ -f "$f" ] && [ "$(tr -cd '\000' < "$f" | wc -c)" -gt 0 ]; then
+		tr -d '\000' < "$f" > /tmp/aq-clean && cat /tmp/aq-clean > "$f"
+		rm -f /tmp/aq-clean
+		echo "aq-sync: repaired NUL bytes in $f" >&2
+	fi
+done
+
 # --- clock (several emulated arches have no RTC driver at boot)
 date -s "@$AQ_EPOCH" >/dev/null 2>&1 || true
 
@@ -57,4 +67,6 @@ esac
 su dev -c "/usr/local/bin/aq-build --repos" || true
 # the bake empties /var/cache/apk, so fetch the package indexes again
 apk update -q >/dev/null 2>&1 || echo "aq-sync: apk update failed" >&2
+# flush the files we just rewrote, so a later hard stop can't corrupt them
+sync
 echo "aq-sync: ok"

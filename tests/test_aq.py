@@ -129,6 +129,97 @@ class ArgvTests(unittest.TestCase):
         self.assertNotIn("aq_packages", " ".join(v2.argv()))
 
 
+    def test_cpu_override_and_append(self):
+        v = self._vm("riscv64", "kernel")
+        argv = v.argv()
+        self.assertEqual(argv[argv.index("-cpu") + 1], arches.get("riscv64").cpu_tcg)
+        c = v.conf()
+        c["cpu"] = "rv64,v=on"
+        c["append"] = "mitigations=off"
+        v.save_conf(c)
+        argv = v.argv()
+        self.assertEqual(argv[argv.index("-cpu") + 1], "rv64,v=on")
+        self.assertTrue(argv[argv.index("-append") + 1].endswith(" mitigations=off"))
+
+    def test_abuild_conf_rendered(self):
+        from alpinequmer import keys
+        with mock.patch.object(self.cfg.__class__, "packager", lambda s: ("A B", "a@b.c")), \
+                mock.patch.object(keys, "abuild_key", lambda cfg: ("a@b.c-1.rsa", None, None)):
+            text = keys.abuild_conf(self.cfg)
+        self.assertIn('PACKAGER="A B <a@b.c>"', text)
+        self.assertIn("/home/dev/.abuild/a@b.c-1.rsa", text)
+        self.assertNotIn("@", text.replace("a@b.c", ""))  # no unrendered placeholders
+
+
+class BoxTests(unittest.TestCase):
+    YAML = """---
+-
+  title: "Standard"
+  flavor: alpine-standard
+  file: alpine-standard-3.24.4-aarch64.iso
+-
+  title: "Mini root filesystem"
+  branch: v3.24
+  arch: aarch64
+  version: 3.24.4
+  flavor: alpine-minirootfs
+  file: alpine-minirootfs-3.24.4-aarch64.tar.gz
+  sha256: abc123
+"""
+
+    def test_parse_releases_yaml(self):
+        from alpinequmer.images import parse_releases_yaml
+        ents = parse_releases_yaml(self.YAML)
+        self.assertEqual(len(ents), 2)
+        mini = [e for e in ents if e["flavor"] == "alpine-minirootfs"][0]
+        self.assertEqual(mini["file"], "alpine-minirootfs-3.24.4-aarch64.tar.gz")
+        self.assertEqual(mini["sha256"], "abc123")
+        self.assertEqual(mini["title"], "Mini root filesystem")
+
+    def test_box_argv(self):
+        from alpinequmer import box
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"AQ_STATE": tmp + "/state", "AQ_SHARED": tmp + "/shared"}
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch.object(box, "binfmt_interpreter",
+                                      lambda a: Path("/usr/bin/qemu-aarch64-static")), \
+                    mock.patch.object(box.shutil, "which", lambda n: "/usr/bin/bwrap"), \
+                    mock.patch.object(box, "userns_prefix", lambda: ["unshare", "--user", "--"]):
+                cfg = Config(Path(tmp) / "none.toml")
+                b = box.Box(cfg, "bx")
+                b.dir.mkdir(parents=True)
+                b.conf_path.write_text('name = "bx"\narch = "aarch64"\nbranch = "edge"\n'
+                                       'version = "edge"\n')
+                a = b.argv(["uname", "-m"], binds=[(Path("/src/x"), "/home/dev/incoming/x", False)])
+                s = " ".join(a)
+                self.assertEqual(a[-2:], ["uname", "-m"])
+                self.assertEqual(a[:4], ["unshare", "--user", "--", "/usr/bin/bwrap"])
+                self.assertNotIn("--unshare-user", a)
+                self.assertIn(f"--bind {b.root} /", s)
+                self.assertIn("--ro-bind /usr/bin/qemu-aarch64-static /usr/bin/qemu-aarch64-static", s)
+                self.assertIn(f"--bind {tmp}/shared/packages /home/dev/packages", s)
+                self.assertIn(f"--bind {tmp}/shared/ccache/aarch64 /home/dev/.ccache", s)
+                self.assertIn("--bind /src/x /home/dev/incoming/x", s)
+                self.assertIn("--setenv AQ_ABUILD_FLAGS -F", s)
+                self.assertEqual(b.guest_path(Path(tmp + "/shared/files/a/b").resolve()),
+                                 "/home/dev/files/a/b")
+
+    def test_subid_range(self):
+        from alpinequmer import box
+        with tempfile.NamedTemporaryFile("w", suffix="subuid", delete=False) as f:
+            f.write(f"someone:200000:65536\n{os.getuid()}:300000:1000\n")
+        try:
+            self.assertEqual(box._subid_range(f.name), (300000, 1000))
+        finally:
+            os.unlink(f.name)
+        self.assertIsNone(box._subid_range("/nonexistent"))
+
+    def test_is_static(self):
+        from alpinequmer.box import _is_static
+        self.assertFalse(_is_static(Path(sys.executable).resolve()))  # dynamically linked
+        self.assertFalse(_is_static(Path(__file__)))  # not ELF
+
+
 class ApkovlTests(unittest.TestCase):
     def test_overlay(self):
         from alpinequmer.bake import _apkovl
@@ -185,6 +276,21 @@ class ReleaseTests(unittest.TestCase):
         with mock.patch.object(self.images, "aports_git_branch", return_value="wip"):
             with self.assertRaises(SystemExit):
                 self.images.resolve_release(self.cfg, "aports")
+
+
+class SocketPathTests(unittest.TestCase):
+    def test_long_and_short_dirs(self):
+        from alpinequmer.vm import SUN_PATH_MAX, VM
+        with tempfile.TemporaryDirectory() as tmp:
+            for depth, expect_local in ((1, True), (12, False)):
+                state = Path(tmp, *(["x" * 9] * depth))
+                with mock.patch.dict(os.environ, {"AQ_STATE": str(state), "XDG_RUNTIME_DIR": tmp}):
+                    v = VM(Config(Path(tmp) / "none.toml"), "x86_64e")
+                    for name in ("serial.sock", "qmp.sock"):
+                        p = v.sock(name)
+                        self.assertLessEqual(len(str(p)), SUN_PATH_MAX)
+                        self.assertEqual(p.parent == v.dir, expect_local)
+                        self.assertEqual(p, v.sock(name))  # deterministic
 
 
 if __name__ == "__main__":

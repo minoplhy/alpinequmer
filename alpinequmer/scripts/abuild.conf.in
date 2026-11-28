@@ -1,0 +1,27 @@
+# alpinequmer abuild configuration (rendered by aq; rewritten on every VM start / box entry)
+# shellcheck shell=sh disable=SC2034  # variables are read by abuild, which sources this file
+PACKAGER="@PACKAGER@"
+MAINTAINER="$PACKAGER"
+PACKAGER_PRIVKEY="/home/dev/.abuild/@KEYNAME@"
+REPODEST="${REPODEST:-/home/dev/packages}"
+SRCDEST="/home/dev/distfiles"
+export CCACHE_DIR=/home/dev/.ccache
+
+# Parallel jobs: one per CPU, but at most one per 320 MiB of available memory, so a
+# small VM doesn't run out of memory on big C++/Go builds. Boxes share the host's
+# memory and also set AQ_MAX_JOBS ([box] jobs in aq.toml).
+_aq_mem=$(awk '/^MemAvailable:/{print int($2 / 327680)}' /proc/meminfo 2>/dev/null)
+[ "${_aq_mem:-0}" -ge 1 ] 2>/dev/null || _aq_mem=1
+JOBS=$(nproc)
+[ "$JOBS" -gt "$_aq_mem" ] && JOBS=$_aq_mem
+[ -n "${AQ_MAX_JOBS:-}" ] && [ "$JOBS" -gt "$AQ_MAX_JOBS" ] && JOBS=$AQ_MAX_JOBS
+export JOBS
+export MAKEFLAGS="-j$JOBS"
+unset _aq_mem
+
+# aq build --debug: keep symbols and split -dbg subpackages
+if [ -n "${AQ_DEBUG:-}" ]; then
+	export DEFAULT_DBG=YesPlease
+	export CFLAGS="$CFLAGS -g -O1"
+	export CXXFLAGS="$CXXFLAGS -g -O1"
+fi

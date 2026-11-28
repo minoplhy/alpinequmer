@@ -144,6 +144,8 @@ def bake(cfg: Config, arch: Arch, release: str, method: str = "auto",
          cpus: int | None = None, verbose: bool = False) -> Path:
     cfg.ensure_dirs()
     branch, version = images.resolve_release(cfg, release)
+    if method == "auto":
+        method = arch.bake
     cloud = images.cloud_image(cfg, arch, branch) if method in ("auto", "cloud") else None
     if method == "cloud" and cloud is None:
         raise SystemExit(f"no official cloud image for {arch.name} on {branch}")
@@ -183,6 +185,7 @@ def bake(cfg: Config, arch: Arch, release: str, method: str = "auto",
         "authorized_keys": keys.authorized_keys(cfg).encode(),
         "abuild.rsa": priv.read_bytes(),
         "abuild.rsa.pub": pub.read_bytes(),
+        "abuild.conf": keys.abuild_conf(cfg).encode(),
         "sdk-setup.sh": (SCRIPTS_DIR / "sdk-setup.sh").read_bytes(),
         "bake-cloud.sh": (SCRIPTS_DIR / "bake-cloud.sh").read_bytes(),
         "meta-data": f"instance-id: aqbake-{stamp}\nlocal-hostname: aqbake\n".encode(),

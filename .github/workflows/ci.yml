@@ -50,4 +50,4 @@ jobs:
         run: pipx run ruff check --output-format github .
       - name: shellcheck
         # guest scripts run under busybox ash, so check them as POSIX sh
-        run: shellcheck -s sh aq alpinequmer/scripts/*.sh
+        run: shellcheck -s sh aq alpinequmer/scripts/*.sh alpinequmer/scripts/abuild.conf.in

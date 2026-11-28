@@ -58,22 +58,7 @@ fetch abuild.rsa "/home/dev/.abuild/$AQ_KEYNAME"
 fetch abuild.rsa.pub "/home/dev/.abuild/$AQ_KEYNAME.pub"
 cp "/home/dev/.abuild/$AQ_KEYNAME.pub" /etc/apk/keys/
 chmod 600 "/home/dev/.abuild/$AQ_KEYNAME"
-cat > /home/dev/.abuild/abuild.conf <<EOF
-PACKAGER="$AQ_PACKAGER"
-MAINTAINER="\$PACKAGER"
-PACKAGER_PRIVKEY="/home/dev/.abuild/$AQ_KEYNAME"
-REPODEST="\${REPODEST:-/home/dev/packages}"
-SRCDEST="/home/dev/distfiles"
-export JOBS=\$(nproc)
-export MAKEFLAGS=-j\$JOBS
-export CCACHE_DIR=/home/dev/.ccache
-# aq build --debug: keep symbols and split -dbg subpackages
-if [ -n "\${AQ_DEBUG:-}" ]; then
-	export DEFAULT_DBG=YesPlease
-	export CFLAGS="\$CFLAGS -g -O1"
-	export CXXFLAGS="\$CXXFLAGS -g -O1"
-fi
-EOF
+fetch abuild.conf /home/dev/.abuild/abuild.conf
 for d in packages distfiles .ccache aports files build incoming .cache; do
 	install -d -o dev -g dev "/home/dev/$d"
 done

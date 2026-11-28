@@ -20,10 +20,13 @@ DEFAULTS: dict = {
     "defaults": {
         "release": "latest-stable",
         "mem": "1G",
-        "cpus": 2,
+        "cpus": 2,        # vCPUs for KVM guests
+        "cpus_tcg": 4,    # vCPUs for emulated guests (multi-threaded TCG scales with host cores)
         "disk": "16G",
         "mirror": "https://dl-cdn.alpinelinux.org/alpine",
     },
+    # Per-arch QEMU -cpu override for emulated guests, e.g. aarch64 = "neoverse-n1"
+    "cpu": {},
     "paths": {
         "state": "state",
         "shared": "shared",
@@ -53,6 +56,15 @@ DEFAULTS: dict = {
             "lua-aports", "gdb-multiarch",
         ],
         "extra": [],
+    },
+    "box": {
+        # `aq box`: packages installed in a new box (qemu-user build environment)
+        "packages": [
+            "alpine-sdk", "atools", "git", "bash", "rsync", "ccache", "pax-utils",
+            "file", "less", "lua-aports",
+        ],
+        # Upper bound on parallel build jobs in a box (it shares the host's memory)
+        "jobs": 4,
     },
     "timeouts": {
         "boot_kvm": 180,

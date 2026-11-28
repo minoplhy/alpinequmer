@@ -37,6 +37,13 @@ def cmd_bake(cfg, a):
          mem=a.mem, verbose=a.verbose)
 
 
+def _default_cpus(cfg, arch) -> int:
+    d = cfg["defaults"]
+    if arch.kvm_ok():
+        return int(d["cpus"])
+    return max(1, min(int(d.get("cpus_tcg", 4)), (os.cpu_count() or 2) // 2))
+
+
 def cmd_create(cfg, a):
     from .bake import bake
     cfg.ensure_dirs()
@@ -49,11 +56,14 @@ def cmd_create(cfg, a):
         print(f"No SDK base for {arch.name} {branch} yet; baking one first.", file=sys.stderr)
         base = bake(cfg, arch, release)
     v = VM(cfg, a.name)
-    v.create(arch, release, mem=a.mem or d["mem"], cpus=a.cpus or d["cpus"], disk=a.disk,
+    v.create(arch, release, mem=a.mem or d["mem"], cpus=a.cpus or _default_cpus(cfg, arch), disk=a.disk,
              shares=a.share, lan=a.lan, lan_mode=a.lan_mode, bridge=a.bridge, lan_ip=a.lan_ip,
              fwds=a.fwd, gdb=a.gdb, shared=not a.no_shared, files=a.file,
              provision=a.provision, base=base)
     c = v.conf()
+    if a.cpu:
+        c["cpu"] = a.cpu
+        v.save_conf(c)
     print(f"Created {a.name}: {arch.name} {c['version']}, ssh port {c['ssh_port']}"
           + (f", lan {c['lan']} {c['lan_ip']}" if c.get("lan") else "")
           + (f", gdb :{c['gdb_port']}" if c.get("gdb_port") else ""), flush=True)
@@ -143,7 +153,7 @@ def cmd_ssh(cfg, a):
 def cmd_console(cfg, a):
     v = _vm(cfg, a.name)
     _need_running(v)
-    sock = v.dir / "serial.sock"
+    sock = v.sock("serial.sock")
     print("Serial console (login dev/dev or root via doas). Ctrl-] to detach.", file=sys.stderr)
     if shutil.which("socat"):
         os.execvp("socat", ["socat", "-,raw,echo=0,escape=0x1d", f"UNIX-CONNECT:{sock}"])
@@ -254,6 +264,13 @@ def cmd_set(cfg, a):
         c["mem"] = val
     elif k == "cpus":
         c["cpus"] = int(val)
+    elif k == "append":
+        c["append"] = "" if val in ("none", "off") else val
+    elif k == "cpu":
+        if val in ("default", ""):
+            c.pop("cpu", None)
+        else:
+            c["cpu"] = val
     elif k == "gdb":
         if val in ("off", "0", "no"):
             c["gdb_port"] = 0
@@ -270,7 +287,7 @@ def cmd_set(cfg, a):
     elif k == "lan_ip":
         c["lan_ip"] = val if "/" in val else val + "/24"
     else:
-        raise SystemExit("settable keys: mem, cpus, gdb, lan, lan_ip")
+        raise SystemExit("settable keys: mem, cpus, cpu, append, gdb, lan, lan_ip")
     v.save_conf(c)
     print(f"{v.name}: {k} = {val}" + ("  (restart to apply)" if v.running else ""))
 
@@ -308,19 +325,54 @@ def _split_build_opts(a):
     a.abuild_args = extra
 
 
+def _resolve_src(cfg, path: str) -> Path:
+    """An APKBUILD dir: a host path, or repo/pkg relative to the aports tree."""
+    src = Path(os.path.expanduser(path)).resolve()
+    if (src / "APKBUILD").exists():
+        return src
+    alt = cfg.aports_dir / path
+    if (alt / "APKBUILD").exists():
+        return alt.resolve()
+    raise SystemExit(f"no APKBUILD in {src}")
+
+
+def _in_aports(cfg, src: Path) -> bool:
+    return src.is_relative_to(cfg.aports_dir.resolve())
+
+
+def _warn_branch(cfg, src: Path, branch: str, who: str, flag: str = "-r") -> None:
+    """Warn when an aport comes from a checkout of a different Alpine branch."""
+    if not _in_aports(cfg, src):
+        return
+    gb = images.aports_git_branch(cfg)
+    want = images.branch_from_git(gb)
+    if want and want != branch:
+        hint = "edge" if want == "edge" else want[1:]
+        other = branch[1:] + "-stable" if branch != "edge" else "master"
+        print(f"warning: aports is on {gb} ({want}) but {who} runs {branch}; "
+              f"dependencies may be missing or too old.\n"
+              f"         Use one created with {flag} {hint} (or {flag} aports), or check out {other}.",
+              file=sys.stderr, flush=True)
+
+
+def _aq_build_args(a, repo: str, guest: str) -> list[str]:
+    args = ["aq-build", "--repo", repo]
+    if a.debug:
+        args.append("--debug")
+    if a.checksum:
+        args.append("--checksum")
+    args.append(guest)
+    if a.abuild_args:
+        args += ["--", *a.abuild_args]
+    return args
+
+
 def cmd_build(cfg, a):
     _split_build_opts(a)
     v = _vm(cfg, a.name)
     _need_running(v)
     c = v.conf()
-    src = Path(os.path.expanduser(a.path)).resolve()
-    if not (src / "APKBUILD").exists():
-        # allow "main/foo" relative to the aports tree
-        alt = cfg.aports_dir / a.path
-        if (alt / "APKBUILD").exists():
-            src = alt.resolve()
-        else:
-            raise SystemExit(f"no APKBUILD in {src}")
+    src = _resolve_src(cfg, a.path)
     guest = _guest_path(cfg, v, src)
     pushed = guest is None
     repo = a.repo
@@ -330,30 +382,9 @@ def cmd_build(cfg, a):
         v.scp([str(src)], f"{GUEST_HOME}/incoming/", to_guest=True)
         repo = repo or "custom"
     elif not repo:
-        parent = src.parent.name
-        try:
-            src.relative_to(cfg.aports_dir.resolve())
-            repo = parent
-        except ValueError:
-            repo = "custom"
-    if src.is_relative_to(cfg.aports_dir.resolve()):
-        gb = images.aports_git_branch(cfg)
-        want = images.branch_from_git(gb)
-        if want and want != c["branch"]:
-            hint = "edge" if want == "edge" else want[1:]
-            print(f"warning: aports is on {gb} ({want}) but {v.name} runs {c['branch']}; "
-                  f"dependencies may be missing or too old.\n"
-                  f"         Use a VM created with -r {hint} (or -r aports), or check out "
-                  f"{c['branch'][1:] + '-stable' if c['branch'] != 'edge' else 'master'}.",
-                  file=sys.stderr, flush=True)
-    args = ["aq-build", "--repo", repo]
-    if a.debug:
-        args.append("--debug")
-    if a.checksum:
-        args.append("--checksum")
-    args.append(guest)
-    if a.abuild_args:
-        args += ["--", *a.abuild_args]
+        repo = src.parent.name if _in_aports(cfg, src) else "custom"
+    _warn_branch(cfg, src, c["branch"], v.name)
+    args = _aq_build_args(a, repo, guest)
     r = subprocess.run(v.ssh_argv(shlex.join(args), tty=sys.stdout.isatty()))
     if r.returncode != 0:
         raise SystemExit(r.returncode)
@@ -487,6 +518,91 @@ def cmd_lan_bridge_help(cfg, a):
           "  sudo chmod u+s /usr/lib/qemu/qemu-bridge-helper   # if not already setuid\n"
           "Then: aq create NAME --lan mynet --lan-mode bridge --bridge br0 --lan-ip 10.78.0.10")
 
+# ---------------------------------------------------------------------- box
+def _box(cfg, name: str):
+    from .box import Box
+    b = Box(cfg, name)
+    b.conf()  # raises if missing
+    return b
+
+
+def cmd_box_create(cfg, a):
+    from .box import Box
+    cfg.ensure_dirs()
+    arch = arches.get(a.arch)
+    release = a.release or cfg["defaults"]["release"]
+    branch, _ = images.resolve_release(cfg, release)
+    Box(cfg, a.name or f"{arch.name}-{branch}").create(arch, release)
+
+
+def cmd_box_shell(cfg, a):
+    b = _box(cfg, a.name)
+    b.refresh()
+    cmd = ["/bin/sh", "-c", " ".join(a.cmd)] if a.cmd else ["/bin/sh", "-l"]
+    argv = b.argv(cmd, cwd=a.cwd)
+    os.execvp(argv[0], argv)
+
+
+def cmd_box_build(cfg, a):
+    from .box import HOME
+    _split_build_opts(a)
+    b = _box(cfg, a.name)
+    b.refresh()
+    c = b.conf()
+    src = _resolve_src(cfg, a.path)
+    guest = b.guest_path(src)
+    binds = []
+    repo = a.repo
+    if guest is None:  # outside the shared workspace: bind it in (rw, for --checksum)
+        guest = f"{HOME}/incoming/{src.name}"
+        binds.append((src, guest, False))
+        repo = repo or "custom"
+    elif not repo:
+        repo = src.parent.name if _in_aports(cfg, src) else "custom"
+    _warn_branch(cfg, src, c["branch"], f"box {b.name}", flag="aq box create -r")
+    r = b.run(_aq_build_args(a, repo, guest), check=False, binds=binds)
+    if r.returncode != 0:
+        print(f"\nBuild failed in box {b.name}. If it failed in check(), the failure may come from "
+              f"qemu-user\n(host kernel, no ptrace); confirm with `aq build <{b.arch.name} vm> {a.path}`.",
+              file=sys.stderr)
+        raise SystemExit(r.returncode)
+    print(f"\nPackages on host: {cfg.shared / 'packages' / repo / b.arch.name}")
+    print(f"Install in a VM:  aq install <{b.arch.name} vm> <pkgname>")
+
+
+def cmd_box_install(cfg, a):
+    b = _box(cfg, a.name)
+    b.refresh()
+    binds, targets = [], []
+    for p in a.pkgs:
+        if p.endswith(".apk") and Path(p).exists():
+            g = f"/tmp/aq-install-{Path(p).name}"
+            binds.append((Path(p).resolve(), g, True))
+            targets.append(g)
+        else:
+            targets.append(p)
+    script = "aq-build --repos && apk update -q; apk add " + " ".join(shlex.quote(t) for t in targets)
+    r = b.sh(script, check=False, binds=binds)
+    raise SystemExit(r.returncode)
+
+
+def cmd_box_ls(cfg, a):
+    from .box import Box
+    rows = [("NAME", "ARCH", "VERSION", "SIZE")]
+    for b in Box.all(cfg):
+        c = b.conf()
+        rows.append((b.name, c["arch"], c["version"], f"{b.size_mb()}M"))
+    w = [max(len(r[i]) for r in rows) for i in range(4)]
+    for r in rows:
+        print("  ".join(x.ljust(w[i]) for i, x in enumerate(r)).rstrip())
+
+
+def cmd_box_rm(cfg, a):
+    b = _box(cfg, a.name)
+    b.remove()
+    print(f"removed box {a.name}")
+
+
 
 # -------------------------------------------------------------------- parser
 RELEASE_HELP = ("edge, stable, 3.24, 3.24-stable, 3.24.4, or aports (match the aports checkout); "
@@ -517,6 +633,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("-r", "--release", help=RELEASE_HELP)
     s.add_argument("--mem")
     s.add_argument("--cpus", type=int)
+    s.add_argument("--cpu", help="QEMU -cpu model (emulated arches), e.g. neoverse-n1")
     s.add_argument("--disk", help="grow disk beyond the base size, e.g. 32G")
     s.add_argument("--share", action="append", default=[], metavar="HOST[:GUEST[:ro]]")
     s.add_argument("--no-shared", action="store_true", help="don't mount the shared workspace")
@@ -547,7 +664,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = add("info", cmd_info, "show VM details")
     s.add_argument("name")
     s.add_argument("--qemu", action="store_true", help="also print the qemu command line")
-    s = add("set", cmd_set, "change mem/cpus/gdb/lan/lan_ip (next start)")
+    s = add("set", cmd_set, "change mem/cpus/cpu/gdb/lan/lan_ip (next start)")
     s.add_argument("name")
     s.add_argument("key")
     s.add_argument("value")
@@ -595,6 +712,36 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("name")
     s.add_argument("tag", nargs="?")
     s.add_argument("--start", action="store_true")
+
+    s = add("box", None, "fast qemu-user build environments (see README: aq box)")
+    bsp = s.add_subparsers(dest="bcmd", required=True, metavar="BOXCMD")
+
+    def badd(name, fn, help):
+        x = bsp.add_parser(name, help=help, description=help)
+        x.set_defaults(fn=fn)
+        return x
+
+    x = badd("create", cmd_box_create, "create a box: Alpine minirootfs + build toolchain")
+    x.add_argument("name", nargs="?", help="default: <arch>-<branch>")
+    x.add_argument("-a", "--arch", default="aarch64", help=f"one of {', '.join(arches.ARCHES)}")
+    x.add_argument("-r", "--release", help=RELEASE_HELP)
+    x = badd("shell", cmd_box_shell, "open a shell (or run CMD) in a box")
+    x.add_argument("--cwd", help="working directory inside the box (default /home/dev)")
+    x.add_argument("name")
+    x.add_argument("cmd", nargs=argparse.REMAINDER)
+    x = badd("build", cmd_box_build, "build an APKBUILD dir in a box and publish to shared/packages")
+    x.add_argument("name")
+    x.add_argument("path")
+    x.add_argument("--debug", action="store_true")
+    x.add_argument("--checksum", action="store_true")
+    x.add_argument("--repo")
+    x.add_argument("abuild_args", nargs=argparse.REMAINDER)
+    x = badd("install", cmd_box_install, "apk add packages (or host .apk files) in a box")
+    x.add_argument("name")
+    x.add_argument("pkgs", nargs="+")
+    badd("ls", cmd_box_ls, "list boxes")
+    x = badd("rm", cmd_box_rm, "delete a box")
+    x.add_argument("name")
 
     s = add("images", cmd_images, "list / download / prune cached images")
     s.add_argument("op", choices=["ls", "pull", "prune"], nargs="?", default="ls")

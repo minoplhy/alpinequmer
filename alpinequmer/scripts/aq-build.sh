@@ -65,7 +65,8 @@ if [ -n "$CHECKSUM" ]; then
 fi
 echo ">>> aq-build: $REPO/$pkg for $ARCH (in $W)"
 doas apk update -q >/dev/null 2>&1 || echo ">>> aq-build: apk update failed" >&2
-abuild -r "$@"
+# shellcheck disable=SC2086  # AQ_ABUILD_FLAGS is a word list (-F inside an `aq box`)
+abuild ${AQ_ABUILD_FLAGS:-} -r "$@"
 
 built="$LOCALREPO/$REPO/$ARCH"
 ls "$built"/*.apk >/dev/null 2>&1 || { echo "aq-build: no packages produced" >&2; exit 1; }

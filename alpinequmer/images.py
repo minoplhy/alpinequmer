@@ -214,6 +214,39 @@ def netboot_files(cfg: Config, arch: Arch, branch: str, refresh: bool = False) -
     return out
 
 
+# --------------------------------------------------------------- minirootfs
+def parse_releases_yaml(text: str) -> list[dict]:
+    """The flat list-of-maps in latest-releases.yaml, without a YAML library."""
+    out: list[dict] = []
+    for line in text.splitlines():
+        if line.strip() in ("---", ""):
+            continue
+        if line.startswith("-"):
+            out.append({})
+            line = line[1:]
+        m = re.match(r"\s*([A-Za-z0-9_]+):\s*(.*?)\s*$", line)
+        if m and out:
+            out[-1][m.group(1)] = m.group(2).strip("'\"")
+    return out
+
+
+def minirootfs(cfg: Config, arch: Arch, branch: str) -> tuple[Path, str]:
+    """Download (cached) the Alpine minirootfs tarball; returns (path, version)."""
+    rel = f"{cfg.mirror}/{branch}/releases/{arch.name}/"
+    try:
+        entries = parse_releases_yaml(_get_text(rel + "latest-releases.yaml"))
+    except urllib.error.URLError as e:
+        raise SystemExit(f"could not fetch {rel}latest-releases.yaml: {e}")
+    ent = next((e for e in entries if e.get("flavor") == "alpine-minirootfs"), None)
+    if not ent or "file" not in ent:
+        raise SystemExit(f"no minirootfs for {arch.name} on {branch}")
+    dest = cfg.images_dir / "minirootfs" / ent["file"]
+    if not dest.exists():
+        print(f"Downloading {ent['file']}", file=sys.stderr)
+        download(rel + ent["file"], dest, sha256=ent.get("sha256") or None)
+    return dest, ent.get("version", branch)
+
+
 # ----------------------------------------------------------- SDK base images
 def sdk_dir(cfg: Config, branch: str, arch: str) -> Path:
     return cfg.images_dir / "sdk" / f"{branch}-{arch}"

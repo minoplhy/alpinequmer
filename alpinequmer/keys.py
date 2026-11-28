@@ -6,7 +6,7 @@ import secrets
 import subprocess
 from pathlib import Path
 
-from .config import Config
+from .config import SCRIPTS_DIR, Config
 
 
 def ssh_key(cfg: Config) -> Path:
@@ -45,3 +45,11 @@ def abuild_key(cfg: Config) -> tuple[str, Path, Path]:
         subprocess.run(["openssl", "rsa", "-in", str(priv), "-pubout", "-out", str(pub)],
                        check=True, capture_output=True)
     return priv.name, priv, pub
+
+
+def abuild_conf(cfg: Config) -> str:
+    """~/.abuild/abuild.conf for VMs, boxes and baked images (one template for all)."""
+    keyname, _, _ = abuild_key(cfg)
+    name, email = cfg.packager()
+    return ((SCRIPTS_DIR / "abuild.conf.in").read_text()
+            .replace("@PACKAGER@", f"{name} <{email}>").replace("@KEYNAME@", keyname))
